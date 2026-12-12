@@ -316,6 +316,77 @@
     for (let i = 0; i < n; i++) for (let k = 0; k < c; k++) { v.setInt16(off, i16[k][i], true); off += 2; }
     return new Blob([buf], { type: 'audio/wav' });
   }
+
+  /* ---- encoder FLAC (lossless): prediktor tetap + Rice, 16-bit, 1–2 kanal ---- */
+  const CRC8 = (() => { const t = new Uint8Array(256); for (let i = 0; i < 256; i++) { let c = i; for (let k = 0; k < 8; k++) c = c & 0x80 ? ((c << 1) ^ 0x07) & 0xff : (c << 1) & 0xff; t[i] = c; } return t; })();
+  const CRC16 = (() => { const t = new Uint16Array(256); for (let i = 0; i < 256; i++) { let c = i << 8; for (let k = 0; k < 8; k++) c = c & 0x8000 ? ((c << 1) ^ 0x8005) & 0xffff : (c << 1) & 0xffff; t[i] = c; } return t; })();
+  function BitW() {
+    let buf = new Uint8Array(16384), n = 0, acc = 0, nb = 0;
+    const put = (b) => { if (n >= buf.length) { const x = new Uint8Array(buf.length * 2); x.set(buf); buf = x; } buf[n++] = b; };
+    return {
+      bits(v, k) {
+        if (k <= 0) return;
+        if (k > 24) { this.bits(Math.floor(v / 65536), k - 16); this.bits(v & 0xffff, 16); return; }
+        acc = (acc << k) | (v & ((1 << k) - 1)); nb += k;
+        while (nb >= 8) { put((acc >>> (nb - 8)) & 0xff); nb -= 8; }
+        acc &= (1 << nb) - 1;
+      },
+      unary(q) { while (q >= 24) { this.bits(0, 24); q -= 24; } this.bits(1, q + 1); },
+      align() { if (nb) { this.bits(0, 8 - nb); } },
+      bytes() { return buf.subarray(0, n); }
+    };
+  }
+  function flacSub(w, x, ord) {
+    const n = x.length, res = new Int32Array(n - ord);
+    for (let i = ord; i < n; i++) {
+      let p = 0;
+      if (ord === 1) p = x[i - 1]; else if (ord === 2) p = 2 * x[i - 1] - x[i - 2];
+      else if (ord === 3) p = 3 * x[i - 1] - 3 * x[i - 2] + x[i - 3]; else if (ord === 4) p = 4 * x[i - 1] - 6 * x[i - 2] + 4 * x[i - 3] - x[i - 4];
+      res[i - ord] = x[i] - p;
+    }
+    return res;
+  }
+  function riceBest(res) {
+    let sum = 0; const u = new Uint32Array(res.length);
+    for (let i = 0; i < res.length; i++) { const r = res[i]; u[i] = r < 0 ? (-r * 2 - 1) : r * 2; sum += u[i]; }
+    const mean = sum / Math.max(1, res.length); let k0 = mean > 1 ? Math.floor(Math.log2(mean)) : 0, best = null;
+    for (let k = Math.max(0, k0 - 1); k <= Math.min(30, k0 + 1); k++) { let bits = 0; for (let i = 0; i < u.length; i++) bits += (u[i] >>> k) + 1 + k; if (!best || bits < best.bits) best = { k, bits, u }; }
+    return best;
+  }
+  function flacFrameSub(w, x, bps) {
+    const n = x.length; let best = null;
+    for (let ord = 0; ord <= 4 && ord < n; ord++) { const res = flacSub(w, x, ord), r = riceBest(res), bits = r.bits + ord * bps + 10; if (!best || bits < best.bits) best = { ord, r, bits }; }
+    const verbatimBits = n * bps;
+    if (best.bits >= verbatimBits) { w.bits(2, 8); for (let i = 0; i < n; i++) w.bits(x[i], bps); return; }
+    w.bits((8 + best.ord) << 1, 8);
+    for (let i = 0; i < best.ord; i++) w.bits(x[i], bps);
+    w.bits(1, 2); w.bits(0, 4); w.bits(best.r.k, 5);
+    const k = best.r.k, u = best.r.u;
+    for (let i = 0; i < u.length; i++) { w.unary(u[i] >>> k); if (k) w.bits(u[i] & ((1 << k) - 1), k); }
+  }
+  async function flacBlob(chs, rate, prog) {
+    const c = chs.length, total = chs[0].length, BS = 4096, i16 = chs.map(floatTo16), frames = [];
+    let minF = 1e9, maxF = 0;
+    for (let f = 0, pos = 0; pos < total; f++, pos += BS) {
+      const len = Math.min(BS, total - pos), h = BitW();
+      h.bits(0xFFF8, 16); h.bits(7, 4); h.bits(0, 4); h.bits(c === 1 ? 0 : 1, 4); h.bits(4, 3); h.bits(0, 1);
+      if (f < 0x80) h.bits(f, 8); else if (f < 0x800) { h.bits(0xC0 | (f >> 6), 8); h.bits(0x80 | (f & 63), 8); }
+      else if (f < 0x10000) { h.bits(0xE0 | (f >> 12), 8); h.bits(0x80 | ((f >> 6) & 63), 8); h.bits(0x80 | (f & 63), 8); }
+      else { h.bits(0xF0 | (f >> 18), 8); h.bits(0x80 | ((f >> 12) & 63), 8); h.bits(0x80 | ((f >> 6) & 63), 8); h.bits(0x80 | (f & 63), 8); }
+      h.bits(len - 1, 16);
+      const hb = h.bytes(); let c8 = 0; for (let i = 0; i < hb.length; i++) c8 = CRC8[c8 ^ hb[i]]; h.bits(c8, 8);
+      for (let k = 0; k < c; k++) { const sub = i16[k].subarray(pos, pos + len); flacFrameSub(h, sub, 16); }
+      h.align(); const fb = h.bytes(); let c16 = 0; for (let i = 0; i < fb.length; i++) c16 = ((c16 << 8) & 0xffff) ^ CRC16[((c16 >> 8) ^ fb[i]) & 0xff];
+      const out = new Uint8Array(fb.length + 2); out.set(fb); out[fb.length] = c16 >> 8; out[fb.length + 1] = c16 & 0xff;
+      frames.push(out); minF = Math.min(minF, out.length); maxF = Math.max(maxF, out.length);
+      if (f % 40 === 0) { if (prog) prog(pos / total); await tick(); }
+    }
+    const si = new Uint8Array(4 + 4 + 34), v = new DataView(si.buffer);
+    si.set([0x66, 0x4C, 0x61, 0x43, 0x80, 0, 0, 34]);
+    const bsz = Math.min(BS, total) || 1; v.setUint16(8, bsz); v.setUint16(10, bsz); v.setUint8(12, minF >> 16); v.setUint16(13, minF & 0xffff); v.setUint8(15, maxF >> 16); v.setUint16(16, maxF & 0xffff);
+    v.setUint8(18, rate >> 12); v.setUint8(19, (rate >> 4) & 0xff); v.setUint8(20, ((rate & 0xf) << 4) | ((c - 1) << 1)); v.setUint8(21, (15 << 4) | ((total / 0x100000000) & 0xf)); v.setUint32(22, total >>> 0);
+    return new Blob([si, ...frames], { type: 'audio/flac' });
+  }
   /* ---- demuxer MP4 minimal: ambil jalur AAC tanpa dekode ---- */
   const MP4EXT = ['mp4', 'm4v', 'mov', 'm4a', '3gp'];
   function u32(d, o) { return d.getUint32(o); }
@@ -419,12 +490,28 @@
     for (let c = 0; c < chN; c++) { const a = new Float32Array(total); let o = 0; for (const s of chunks) { a.set(s[c], o); o += s[c].length; } chs.push(a); }
     return { chs, rate };
   }
+  // Baca laju sampel asli (WAV, FLAC, MP3) agar tidak diubah saat dekode; 0 bila tidak diketahui.
+  function sniffRate(u) {
+    const dv = new DataView(u.buffer, u.byteOffset, u.byteLength), t4 = (o) => String.fromCharCode(u[o], u[o + 1], u[o + 2], u[o + 3]);
+    if (u.length > 28 && t4(0) === 'RIFF' && t4(8) === 'WAVE') { const r = dv.getUint32(24, true); return r >= 8000 && r <= 96000 ? r : 0; }
+    if (u.length > 22 && t4(0) === 'fLaC') { const r = (u[18] << 12) | (u[19] << 4) | (u[20] >> 4); return r >= 8000 && r <= 96000 ? r : 0; }
+    let p = 0; if (t4(0).slice(0, 3) === 'ID3' && u.length > 10) p = 10 + ((u[6] & 127) << 21 | (u[7] & 127) << 14 | (u[8] & 127) << 7 | (u[9] & 127));
+    for (let i = p; i + 4 < u.length && i < p + 8192; i++) {
+      if (u[i] === 0xff && (u[i + 1] & 0xe0) === 0xe0) {
+        const ver = (u[i + 1] >> 3) & 3, lay = (u[i + 1] >> 1) & 3, si = (u[i + 2] >> 2) & 3;
+        if (ver === 1 || lay !== 1 || si === 3) continue;
+        const base = [44100, 48000, 32000][si]; return ver === 3 ? base : ver === 2 ? base / 2 : base / 4;
+      }
+    }
+    return 0;
+  }
   async function getPcm(file, o, prog) {
     const AC = window.AudioContext || window.webkitAudioContext, e = ext(file.name);
     if (AC && !o._forceWC) {
-      const ctx = new AC();
+      const ab = await file.arrayBuffer(), sr = sniffRate(new Uint8Array(ab, 0, Math.min(ab.byteLength, 65536)));
+      let ctx; try { ctx = sr ? new AC({ sampleRate: sr }) : new AC(); } catch (e) { ctx = new AC(); }
       try {
-        const a = await ctx.decodeAudioData(await file.arrayBuffer()), chs = [];
+        const a = await ctx.decodeAudioData(ab), chs = [];
         for (let k = 0; k < Math.min(2, a.numberOfChannels); k++) chs.push(a.getChannelData(k));
         return { chs, rate: a.sampleRate };
       } catch (err) { /* coba jalur cadangan di bawah */ } finally { ctx.close && ctx.close(); }
@@ -455,6 +542,7 @@
         } }
       const chN = chs.length;
       if (o.to === 'wav') { out.push({ name: b + '.wav', blob: wavBlob(chs, rate) }); continue; }
+      if (o.to === 'flac') { out.push({ name: b + '.flac', blob: await flacBlob(chs, rate, (x) => P(0.5 + 0.5 * x, 'mengonversi ' + Math.round(x * 100) + '%')), note: 'FLAC tanpa kehilangan kualitas dari sumbernya; sumber MP3 tidak menjadi lebih jernih.' }); continue; }
       try { await loadScript(CDN.lame); } catch (e) { throw new Error('Komponen MP3 gagal dimuat (periksa koneksi internet). Anda bisa memilih AAC atau WAV sebagai alternatif.'); }
       const kbps = +o.bitrate || 128, enc = new window.lamejs.Mp3Encoder(chN, rate, kbps);
       const L = floatTo16(chs[0]), R = chN > 1 ? floatTo16(chs[1]) : null, parts = [], step = 1152 * 20;
